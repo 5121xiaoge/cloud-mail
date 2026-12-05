@@ -118,12 +118,11 @@
         </div>
 
         <div class="auth-header">
-          <h2>{{ $t('loginPage.welcome') }}</h2>
-          <p>{{ $t('loginTitle') }}</p>
+          <h2>{{ $t(isRegistering ? 'loginPage.createAccount' : 'loginPage.welcome') }}</h2>
+          <p>{{ $t(isRegistering ? 'loginPage.inviteRegistrationHint' : 'loginTitle') }}</p>
         </div>
 
-        <!-- 登录（系统仅允许超级管理员使用，已移除注册 / 第三方登录） -->
-        <form class="auth-form" novalidate @submit.prevent="submit">
+        <form v-if="!isRegistering" class="auth-form" novalidate @submit.prevent="submit">
           <div class="field">
             <label class="field-label" for="login-email">{{ $t('emailAccount') }}</label>
             <div class="email-control" :class="{ 'with-domain': showDomainSelect }"
@@ -165,6 +164,38 @@
             {{ $t('loginBtn') }}
           </el-button>
         </form>
+        <form v-else class="auth-form" @submit.prevent="submitRegistration">
+          <div class="field">
+            <label class="field-label" for="register-email">{{ $t('emailAccount') }}</label>
+            <el-input id="register-email" ref="registerEmailRef" v-model.trim="registration.email" size="large"
+                      name="email" type="email" autocomplete="email" spellcheck="false" required/>
+          </div>
+          <div class="field">
+            <label class="field-label" for="register-code">{{ $t('regKey') }}</label>
+            <el-input id="register-code" v-model.trim="registration.code" size="large" type="password"
+                      name="invite-code" autocomplete="off" spellcheck="false" show-password required/>
+          </div>
+          <div class="field">
+            <label class="field-label" for="register-password">{{ $t('password') }}</label>
+            <el-input id="register-password" v-model="registration.password" size="large" type="password"
+                      name="new-password" autocomplete="new-password" :placeholder="$t('loginPage.enterNewPassword')"
+                      :minlength="6" :maxlength="128" show-password required/>
+          </div>
+          <div class="field">
+            <label class="field-label" for="register-confirm">{{ $t('confirmPwd') }}</label>
+            <el-input id="register-confirm" ref="registerConfirmRef" v-model="registration.confirm" size="large"
+                      type="password" name="confirm-password" autocomplete="new-password" :maxlength="128"
+                      show-password required/>
+          </div>
+          <p v-if="registrationError" class="registration-error" role="alert">{{ registrationError }}</p>
+          <el-button class="submit-btn" type="primary" native-type="submit" size="large" :loading="registrationLoading">
+            {{ $t('loginPage.inviteRegistration') }}
+          </el-button>
+        </form>
+        <el-button v-if="inviteRegistrationAvailable" class="auth-switch" link type="primary" native-type="button"
+                   :disabled="loginLoading || registrationLoading" @click="switchAuthForm">
+          {{ $t(isRegistering ? 'loginPage.backToLogin' : 'loginPage.inviteRegistration') }}
+        </el-button>
 
         <div class="auth-footer">
           <span class="footer-secure">
@@ -184,7 +215,7 @@
 import {toggleTheme} from '@/utils/theme-transition.js'
 import router from "@/router";
 import {computed, nextTick, reactive, ref, watch} from "vue";
-import {login} from "@/request/login.js";
+import {login, register} from "@/request/login.js";
 import {websiteConfig} from "@/request/setting.js";
 import {isEmail} from "@/utils/verify-utils.js";
 import {useSettingStore} from "@/store/setting.js";
@@ -214,6 +245,28 @@ const verifyToken = ref('')
 const verifyError = ref(false)
 const verifyRetry = ref(0)
 const needsVerification = computed(() => verifyRequired.value || settingStore.settings.loginVerify === 0)
+const registrationOpen = ref(false)
+const registrationLoading = ref(false)
+const registrationError = ref('')
+const registerEmailRef = ref()
+const registerConfirmRef = ref()
+const registration = reactive({ email: '', code: '', password: '', confirm: '' })
+const inviteRegistrationAvailable = computed(() => {
+  const { adminOnly, register, regKey, registerVerify } = settingStore.settings
+  // The invitation form only supports required invitations without a separate verification challenge.
+  return adminOnly === false && register === 0 && regKey === 0 && registerVerify === 1
+})
+const isRegistering = computed(() => inviteRegistrationAvailable.value && registrationOpen.value)
+
+function closeRegistration() {
+  registrationOpen.value = false
+  registrationError.value = ''
+  Object.assign(registration, { email: '', code: '', password: '', confirm: '' })
+}
+
+watch(inviteRegistrationAvailable, available => {
+  if (!available) closeRegistration()
+})
 
 watch(() => [verifyContainer.value, settingStore.settings.siteKey, verifyRetry.value], async ([container, sitekey], _, onCleanup) => {
   verifyToken.value = ''
@@ -344,6 +397,55 @@ function showError(message) {
     type: 'error',
     plain: true,
   })
+}
+
+async function switchAuthForm() {
+  if (!inviteRegistrationAvailable.value || loginLoading.value || registrationLoading.value) return
+  if (isRegistering.value) {
+    closeRegistration()
+    await nextTick()
+    loginPwdRef.value?.focus()
+  } else {
+    form.password = ''
+    registrationOpen.value = true
+    await nextTick()
+    registerEmailRef.value?.focus()
+  }
+}
+
+async function submitRegistration() {
+  if (!isRegistering.value || registrationLoading.value) return
+  registrationError.value = ''
+  const { email, code, password, confirm } = registration
+  if (!isEmail(email)) {
+    registrationError.value = t('notEmailMsg')
+    registerEmailRef.value?.focus()
+    return
+  }
+  if (!code || password.length < 6 || password.length > 128) return
+  if (password !== confirm) {
+    registrationError.value = t('confirmPwdFailMsg')
+    registerConfirmRef.value?.focus()
+    return
+  }
+
+  registrationLoading.value = true
+  try {
+    const address = email.toLowerCase()
+    await register({ email: address, password, code }, { noMsg: true })
+    form.email = address
+    closeRegistration()
+    ElMessage({ message: t('regSuccessMsg'), type: 'success', plain: true })
+    await nextTick()
+    loginPwdRef.value?.focus()
+  } catch (error) {
+    if (isRegistering.value) {
+      registrationError.value = error?.response ? t('networkErrorMsg') : (error?.message || t('reqFailErrorMsg'))
+    }
+  } finally {
+    registration.password = registration.confirm = ''
+    registrationLoading.value = false
+  }
 }
 
 const submit = () => {
@@ -1023,6 +1125,17 @@ function refreshWebsiteConfig() {
 .auth-form {
   display: flex;
   flex-direction: column;
+}
+
+.auth-switch {
+  margin-top: 12px;
+  min-height: 36px;
+}
+
+.registration-error {
+  margin: 0 0 8px;
+  color: var(--el-color-danger);
+  font-size: 14px;
 }
 
 .field {

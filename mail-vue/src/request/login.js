@@ -8,6 +8,6 @@ export function logout() {
     return http.delete('/logout')
 }
 
-export function register(form) {
-    return http.post('/register', form)
+export function register(form, options) {
+    return http.post('/register', form, options)
 }
