@@ -32,7 +32,8 @@ import verifyUtils from '../utils/verify-utils';
 import { notifyMailWsFromContext } from '../websocket/notify';
 import proxyService from './proxy-service';
 import adminMode from '../security/admin-mode';
-import { signAttContent } from '../utils/att-sign';
+import { runSendRequest } from './send-request-service';
+import resendEvents from './resend-event-service';
 
 const emailService = {
 
@@ -93,7 +94,12 @@ const emailService = {
 
 		// Capture the cursor before the list so concurrent deliveries can still be polled.
 		// 总数和最新游标只有首页（emailId=0）需要，翻页时跳过这两次查询
-		let latestEmail = emailId ? null : await orm(c).select({ ...email, deliveryId: emailDelivery.deliveryId }).from(email)
+		let latestEmail = emailId ? null : await orm(c).select({
+			emailId: email.emailId,
+			deliveryId: emailDelivery.deliveryId,
+			accountId: email.accountId,
+			userId: email.userId,
+		}).from(email)
 			.leftJoin(account, eq(account.accountId, email.accountId))
 			.leftJoin(emailDelivery, eq(emailDelivery.emailId, email.emailId)).where(
 				and(
@@ -392,6 +398,17 @@ const emailService = {
 
 	// 发送入口：公共校验、参数准备、渠道选择和结果汇总。
 	async send(c, params, userId) {
+		if (params?.requestId !== undefined) {
+			return runSendRequest(c, userId, params.requestId, attempt => this.sendOnce(c, params, userId, attempt));
+		}
+		// Older clients expect an array for successful ordinary sends.
+		const outcome = await this.sendOnce(c, params, userId);
+		if (params.manyType === 'divide' || outcome.recordWarning || outcome.uncertainRecipients.length) return outcome;
+		if (outcome.error) throw new BizError(outcome.error);
+		return outcome.emails;
+	},
+
+	async sendOnce(c, params, userId, attempt) {
 		let {
 			accountId, //发送账号id
 			name, //发件人名字
@@ -422,10 +439,6 @@ const emailService = {
 		bccEmail = bccEmail.filter(address => !takenAddress.has(address.toLowerCase()));
 
 		const { resendTokens, r2Domain, send, domainList } = await settingService.query(c);
-
-		// 引用正文里的 /proxy?url= 还原成原始外链再发。
-		content = proxyService.restoreHtml(content);
-		let { imageDataList, html } = await attService.toImageUrlHtml(c, content);
 
 		//判断是否关闭发件功能
 		if (send === settingConst.send.CLOSE) {
@@ -526,6 +539,10 @@ const emailService = {
 
 		}
 
+		// 还原代理图片；引用已有附件时按当前发件用户校验归属。
+		content = proxyService.restoreHtml(content);
+		const { imageDataList, html } = await attService.toImageUrlHtml(c, content, userId);
+
 		const sendParams = {
 			name,
 			accountEmail: accountRow.email,
@@ -558,6 +575,10 @@ const emailService = {
 				throw new BizError(t('recipientLimit'));
 			}
 		}
+		if (!allInternal && !useCloudflareEmail && separate) {
+			if (receiveEmail.length > 100) throw new BizError(t('resendRecipientLimit'), 400);
+			if (sendParams.attachments.length) throw new BizError(t('resendSeparateAttachments'), 400);
+		}
 
 		// sendParams 用于渠道请求，saveParams 保留保存记录所需的账号、权限和附件数据。
 		const context = {
@@ -567,14 +588,17 @@ const emailService = {
 				sendEmail: accountRow.email,
 				ccEmail, bccEmail,
 				messageId: emailRow.messageId,
-				sendType, useCloudflareEmail, roleRow, r2Domain,
+				sendType, roleRow, r2Domain,
 				imageDataList, attachments
 			}
 		};
 
 		// 原子预占发送额度，防止并发请求同时通过上面的额度检查；未实际发出的部分在最后退回
 		const quotaLimited = !adminMode.isAdmin(c, userRow.email) && !!roleRow.sendCount && roleRow.sendType !== 'internal';
+		// 完成校验后，在任何写入额度或调用投递渠道前持久化提交状态。
+		await attempt?.begin();
 		if (quotaLimited && !await userService.reserveSendCount(c, userId, quotaCount, roleRow.sendCount)) {
+			await attempt?.cancelBeforeSending();
 			throw new BizError(t(roleRow.sendType === 'day' ? 'daySendLack' : 'totalSendLack'), 403);
 		}
 		context.saveParams.quotaReserved = quotaLimited;
@@ -590,40 +614,70 @@ const emailService = {
 		}
 
 		const emailResults = [];
+		const acceptedRecipients = new Set();
+		const uncertainRecipients = [];
+		let usedQuota = 0;
+		let confirmedCount = 0;
+		let recordWarning = false;
 		let sendError = '';
 
 		// 渠道每完成一组发送并保存记录后返回结果，后续发送失败仍保留已完成部分。
 		try {
 			for await (const delivery of deliveries) {
+				emailResults.push(...(delivery.emails || []));
+				for (const address of delivery.accepted || []) acceptedRecipients.add(address);
+				uncertainRecipients.push(...(delivery.uncertain || []));
+				usedQuota += delivery.usedQuota || 0;
+				if (delivery.accepted) confirmedCount += delivery.usedQuota;
+				recordWarning ||= !!delivery.recordWarning;
 				if (delivery.error) {
-					sendError = delivery.error.message;
+					sendError = delivery.error;
 					break;
 				}
-
-				emailResults.push(...delivery.emails);
 			}
 		} finally {
-			// 退回预占但未实际发出的额度
-			const deliveredCount = emailResults.reduce((sum, item) => sum + (item.deliveredCount || 0), 0);
-			if (quotaLimited && quotaCount > deliveredCount) {
-				await userService.incrUserSendCount(c, deliveredCount - quotaCount, userId);
+			if (quotaLimited && quotaCount > usedQuota) {
+				try {
+					await userService.incrUserSendCount(c, usedQuota - quotaCount, userId);
+				} catch {
+					recordWarning = true;
+				}
 			}
 		}
 
-		if (!separate) {
-			if (sendError) throw new BizError(sendError);
-			return emailResults;
+		if (confirmedCount) {
+			const task = this.recordSendStatistics(c, confirmedCount).catch(() => console.warn('Could not update daily send statistics'));
+			try { c.executionCtx?.waitUntil(task); } catch {}
 		}
-
-		// 分开发送只返回尚未完成的收件人，供前端保留并重试。
-		const sentRecipients = emailResults.flatMap(item =>
-			JSON.parse(item.recipient).map(recipient => recipient.address)
-		);
 		return {
 			emails: emailResults,
-			failedRecipients: sendParams.receiveEmail.filter(address => !sentRecipients.includes(address)),
+			acceptedCount: acceptedRecipients.size,
+			failedRecipients: sendParams.receiveEmail.filter(address => !acceptedRecipients.has(address) && !uncertainRecipients.includes(address)),
+			uncertainRecipients,
+			recordWarning,
 			error: sendError
 		};
+	},
+
+	async recordSendStatistics(c, count) {
+		const key = kvConst.SEND_DAY_COUNT + dayjs().format('YYYY-MM-DD');
+		const total = Number(await c.env.kv.get(key)) || 0;
+		await c.env.kv.put(key, JSON.stringify(total + count), { expirationTtl: 86400 });
+	},
+
+	quotaFor(params, recipients) {
+		return recipients.length + params.ccEmail.length + params.bccEmail.length;
+	},
+
+	async recordAccepted(c, saveParams, receiveEmail, providerId) {
+		const result = { accepted: receiveEmail, usedQuota: this.quotaFor(saveParams, receiveEmail) };
+		try {
+			const email = await this.saveSentEmail(c, { ...saveParams, receiveEmail, providerId });
+			return { ...result, emails: [email] };
+		} catch {
+			console.error('Provider accepted message; saving local sent record failed');
+			return { ...result, recordWarning: true };
+		}
 	},
 
 	// 站内发送：普通发送共用一条发件记录，分开发送则每人一条，再写入站内收件箱。
@@ -632,11 +686,21 @@ const emailService = {
 			? sendParams.receiveEmail.map(address => [address])
 			: [sendParams.receiveEmail];
 		for (const receiveEmail of recipientGroups) {
-			const emailResult = await this.saveSentEmail(c, { ...saveParams, receiveEmail });
-			const inboxAddresses = [...receiveEmail, ...sendParams.ccEmail, ...sendParams.bccEmail];
-			const emailRowList = await this.HandleOnSiteEmail(c, inboxAddresses, emailResult, emailResult.attList);
-			await this.forwardOnSiteEmail(c, emailRowList, { sendParams: { ...sendParams, receiveEmail } });
-			yield { emails: [emailResult] };
+			let emailResult;
+			let rows;
+			try {
+				emailResult = await this.saveSentEmail(c, { ...saveParams, receiveEmail, includeEmbedded: true });
+				const inboxAddresses = [...receiveEmail, ...sendParams.ccEmail, ...sendParams.bccEmail];
+				rows = await this.HandleOnSiteEmail(c, inboxAddresses, emailResult, emailResult.attList);
+			} catch {
+				yield { uncertain: receiveEmail, usedQuota: this.quotaFor(saveParams, receiveEmail), error: t('sendOutcomeUnknown') };
+				return;
+			}
+			const task = this.forwardOnSiteEmail(c, rows, { sendParams: { ...sendParams, receiveEmail } })
+				.catch(() => console.error('Forwarding failed after local delivery'));
+			try { c.executionCtx?.waitUntil(task); } catch {}
+			emailResult.attList = emailResult.attList.filter(row => row.type === attConst.type.ATT);
+			yield { emails: [emailResult], accepted: receiveEmail, usedQuota: this.quotaFor(saveParams, receiveEmail) };
 		}
 	},
 
@@ -649,55 +713,49 @@ const emailService = {
 			let result;
 			try {
 				result = await this.sendByCloudflareEmail(c, { ...sendParams, receiveEmail });
-			} catch (error) {
-				if (!separate) throw error;
-				// 分开发送遇到渠道错误即停止，已成功的记录由入口汇总。
-				yield { error: { message: error.message } };
+			} catch {
+				yield { uncertain: receiveEmail, usedQuota: this.quotaFor(saveParams, receiveEmail), error: t('sendOutcomeUnknown') };
 				return;
 			}
-			const emailResult = await this.saveSentEmail(c, {
-				...saveParams, receiveEmail, providerId: result.data.id
-			});
-			yield { emails: [emailResult] };
+			yield await this.recordAccepted(c, saveParams, receiveEmail, result?.data?.id);
 		}
 	},
 
 	// Resend 分开发送一次最多提交 100 封独立邮件，普通发送仍调用单封接口。
 	async *sendResend(c, { separate, resendToken, sendParams, saveParams }) {
-		if (separate && sendParams.receiveEmail.length > 100) {
-			throw new BizError(t('resendRecipientLimit'));
-		}
-		// 批量接口不支持附件，包含正文转换得到的内嵌附件。
-		if (separate && sendParams.attachments.length > 0) {
-			throw new BizError(t('resendSeparateAttachments'));
-		}
+		const uncertain = { uncertain: sendParams.receiveEmail, usedQuota: this.quotaFor(saveParams, sendParams.receiveEmail), error: t('sendOutcomeUnknown') };
 		let result;
 		try {
 			result = separate
 				? await this.sendBatchByResend(resendToken, sendParams)
 				: await this.sendByResend(resendToken, sendParams);
-		} catch (error) {
-			if (!separate) throw error;
-			yield { error: { message: error.message } };
+		} catch {
+			yield uncertain;
 			return;
 		}
-		if (result.error) {
-			yield { error: result.error };
+		if (result?.error) {
+			const status = Number(result.error.statusCode);
+			// A definite provider rejection may be retried; transport and server errors are ambiguous.
+			yield status >= 400 && status < 500 && status !== 408 && status !== 409
+				? { error: result.error.message || t('sendProviderRejected') } : uncertain;
+			return;
+		}
+		const batch = result?.data?.data;
+		if (separate
+			? !Array.isArray(batch) || batch.length !== sendParams.receiveEmail.length || batch.some(item => !item?.id)
+			: !result?.data?.id) {
+			yield uncertain;
 			return;
 		}
 		// 严格校验模式下，批量返回的邮件 ID 按提交顺序对应各收件人。
 		const items = separate
 			? sendParams.receiveEmail.map((address, index) => ({
-				receiveEmail: [address], id: result.data.data[index].id
+				receiveEmail: [address], id: batch[index].id
 			}))
 			: [{ receiveEmail: sendParams.receiveEmail, id: result.data?.id }];
-		const emails = [];
 		for (const item of items) {
-			emails.push(await this.saveSentEmail(c, {
-				...saveParams, receiveEmail: item.receiveEmail, providerId: item.id
-			}));
+			yield await this.recordAccepted(c, { ...saveParams, resend: true }, item.receiveEmail, item.id);
 		}
-		yield { emails };
 	},
 
 	// 三个渠道共用的发件记录保存：恢复正文图片 URL、保存附件并更新发送计数。
@@ -705,7 +763,7 @@ const emailService = {
 		const {
 			accountId, userId, name, subject, text, html, sendEmail, receiveEmail,
 			ccEmail = [], bccEmail = [],
-			providerId, messageId, sendType, useCloudflareEmail,
+			providerId, messageId, sendType,
 			roleRow, r2Domain, attachments
 		} = params;
 		const imageDataList = params.imageDataList.map(item => ({
@@ -715,7 +773,7 @@ const emailService = {
 			sendEmail, name, subject, text, accountId, userId,
 			content: this.imgReplace(html, imageDataList, r2Domain),
 			listText: this.toListText({ text, content: html }),
-			status: useCloudflareEmail ? emailConst.status.DELIVERED : emailConst.status.SENT,
+			status: emailConst.status.SENT,
 			type: emailConst.type.SEND,
 			resendEmailId: providerId,
 			recipient: JSON.stringify(receiveEmail.map(address => ({ address, name: '' }))),
@@ -725,6 +783,9 @@ const emailService = {
 		if (sendType === 'reply') {
 			emailData.inReplyTo = messageId;
 			emailData.relation = messageId;
+		}
+		if (params.resend && providerId) {
+			Object.assign(emailData, await resendEvents.sentFields(c, providerId));
 		}
 		const deliveredCount = receiveEmail.length + ccEmail.length + bccEmail.length;
 		if (!params.quotaReserved && roleRow.sendCount && roleRow.sendType !== 'internal') {
@@ -742,19 +803,8 @@ const emailService = {
 			await attService.saveSendAtt(c, attachments, userId, accountId, emailResult.emailId);
 		}
 
-		const attList = await attService.selectByEmailIds(c, [emailResult.emailId]);
+		const attList = await attService.selectByEmailIds(c, [emailResult.emailId], params.includeEmbedded);
 		emailResult.attList = attList;
-
-		const dateStr = dayjs().format('YYYY-MM-DD');
-		let daySendTotal = await c.env.kv.get(kvConst.SEND_DAY_COUNT + dateStr);
-
-		//记录每天发件次数统计
-		if (!daySendTotal) {
-			await c.env.kv.put(kvConst.SEND_DAY_COUNT + dateStr, JSON.stringify(deliveredCount), { expirationTtl: 60 * 60 * 24 });
-		} else  {
-			daySendTotal = Number(daySendTotal) + deliveredCount
-			await c.env.kv.put(kvConst.SEND_DAY_COUNT + dateStr, JSON.stringify(daySendTotal), { expirationTtl: 60 * 60 * 24 });
-		}
 
 		return emailResult;
 	},
@@ -1089,6 +1139,7 @@ const emailService = {
 		}
 
 		await orm(c).update(email).set({ status, message: message }).where(eq(email.emailId, sendEmailData.emailId)).run();
+		Object.assign(sendEmailData, { status, message });
 
 		return emailRowList;
 	},
@@ -1214,6 +1265,7 @@ const emailService = {
 	async latest(c, params, userId) {
 		await emailDeliveryService.ensure(c);
 		let { emailId, deliveryId, accountId, allReceive } = params;
+		const brief = Number(params.full) === 0;
 		allReceive = Number(allReceive);
 		const hasDeliveryCursor = deliveryId !== undefined && Number.isSafeInteger(Number(deliveryId)) && Number(deliveryId) >= 0;
 
@@ -1225,7 +1277,7 @@ const emailService = {
 			allReceive = accountRow.allReceive;
 		}
 
-		let list = await orm(c).select({...email, deliveryId: emailDelivery.deliveryId}).from(email)
+		const list = await orm(c).select({ ...(brief ? emailBriefColumns : emailListColumns), deliveryId: emailDelivery.deliveryId }).from(email)
 			.leftJoin(emailDelivery, eq(emailDelivery.emailId, email.emailId))
 			.leftJoin(
 				account,
@@ -1238,14 +1290,16 @@ const emailService = {
 					eq(email.isDel, isDel.NORMAL),
 					eq(account.isDel, isDel.NORMAL),
 					allReceive ? undefined : eq(email.accountId, accountId),
-					eq(email.type, emailConst.type.RECEIVE)
+					eq(email.type, emailConst.type.RECEIVE),
+					ne(email.status, emailConst.status.SAVING)
 				))
 			.orderBy(asc(hasDeliveryCursor ? emailDelivery.deliveryId : email.emailId))
 			.limit(20);
 
-		await this.emailAddAtt(c, list);
-		for (const item of list) {
-			item.listText = item.listText || this.toListText(item);
+		if (brief) this.applyListText(list);
+		else {
+			await this.emailAddAtt(c, list);
+			for (const item of list) item.listText ||= this.toListText(item);
 		}
 		return list;
 	},
@@ -1272,14 +1326,6 @@ const emailService = {
 		}
 	},
 
-	updateEmailStatus(c, params) {
-		const { status, resendEmailId, message } = params;
-		return orm(c).update(email).set({
-			status: status,
-			message: message
-		}).where(eq(email.resendEmailId, resendEmailId)).returning().get();
-	},
-
 	async selectUserEmailCountList(c, userIds, type, del = isDel.NORMAL) {
 		const result = await orm(c)
 			.select({
@@ -1298,6 +1344,7 @@ const emailService = {
 	},
 
 	async allList(c, params) {
+		await emailDeliveryService.ensure(c);
 
 		let { emailId, size, name, subject, accountEmail, userEmail, type, timeSort, full, text, searchType, startDate, endDate } = params;
 
@@ -1351,17 +1398,22 @@ const emailService = {
 			query.orderBy(desc(email.emailId));
 		}
 
-		const listQuery = query.limit(size).all();
-		const totalQuery = emailId ? Promise.resolve(null) : queryCount.get();
-		const latestEmailQuery = emailId ? Promise.resolve(null) : orm(c).select({
+		// 先读取投递水位，再查列表；两者之间到达的邮件仍可补拉。
+		const useDeliveryCursor = Number(params.deliveryCursor) === 1;
+		const latestEmail = emailId ? null : await orm(c).select({
 			emailId: email.emailId,
+			...(useDeliveryCursor ? { deliveryId: emailDelivery.deliveryId } : {}),
 			accountId: email.accountId,
 			userId: email.userId,
 		}).from(email)
-			.where(eq(email.type, emailConst.type.RECEIVE))
-			.orderBy(desc(email.emailId)).limit(1).get();
+			.innerJoin(emailDelivery, eq(emailDelivery.emailId, email.emailId))
+			.where(and(eq(email.type, emailConst.type.RECEIVE), ne(email.status, emailConst.status.SAVING)))
+			.orderBy(desc(useDeliveryCursor ? emailDelivery.deliveryId : email.emailId)).limit(1).get();
 
-		let [list, totalRow, latestEmail] = await Promise.all([listQuery, totalQuery, latestEmailQuery]);
+		const [list, totalRow] = await Promise.all([
+			query.limit(size).all(),
+			emailId ? null : queryCount.get(),
+		]);
 
 		if (full) {
 			await this.emailAddAtt(c, list);
@@ -1369,37 +1421,63 @@ const emailService = {
 			this.applyListText(list);
 		}
 
-		if (!latestEmail && !emailId) {
-			latestEmail = {
+		const cursor = latestEmail ?? (emailId ? null : {
 				emailId: 0,
+				...(useDeliveryCursor ? { deliveryId: 0 } : {}),
 				accountId: 0,
 				userId: 0,
-			}
-		}
+		});
 
-		return { list: list, total: totalRow ? totalRow.total : null, latestEmail };
+		return { list, total: totalRow ? totalRow.total : null, latestEmail: cursor };
 	},
 
 	async allEmailLatest(c, params) {
-
-		const { emailId } = params;
-
-		let list = await orm(c).select({ ...emailListColumns, userEmail: user.email }).from(email)
+		await emailDeliveryService.ensure(c);
+		const { emailId, deliveryId } = params;
+		const cursor = Number(deliveryId ?? emailId ?? 0);
+		if (!Number.isSafeInteger(cursor) || cursor < 0) throw new BizError(t('paramError'), 400);
+		const brief = deliveryId !== undefined;
+		const column = brief ? emailDelivery.deliveryId : email.emailId;
+		const list = await orm(c).select({
+			...(brief ? { ...emailBriefColumns, deliveryId: emailDelivery.deliveryId } : emailListColumns),
+			userEmail: user.email,
+		}).from(email)
+			.innerJoin(emailDelivery, eq(emailDelivery.emailId, email.emailId))
 			.leftJoin(user, eq(email.userId, user.userId))
 			.where(
 				and(
-					gt(email.emailId, emailId),
+					gt(column, cursor),
 					eq(email.type, emailConst.type.RECEIVE),
 					ne(email.status, emailConst.status.SAVING)
 				))
-			.orderBy(asc(email.emailId))
+			.orderBy(asc(column))
 			.limit(50);
-
-		await this.emailAddAtt(c, list);
-		for (const item of list) {
-			item.listText = item.listText || this.toListText(item);
+		if (brief) this.applyListText(list);
+		else {
+			await this.emailAddAtt(c, list);
+			for (const item of list) item.listText ||= this.toListText(item);
 		}
 		return list;
+	},
+
+	async detail(c, params, userId) {
+		const emailId = paramUtils.id(params?.emailId);
+		const conditions = [eq(email.emailId, emailId), ne(email.status, emailConst.status.SAVING)];
+		if (userId !== undefined) {
+			conditions.push(eq(email.userId, userId), eq(email.isDel, isDel.NORMAL));
+		}
+		const query = orm(c).select({
+			...emailListColumns,
+			...(userId === undefined ? {} : { starId: star.starId })
+		}).from(email);
+		if (userId !== undefined) {
+			query.leftJoin(star, and(eq(star.emailId, email.emailId), eq(star.userId, userId)));
+		}
+		const row = await query.where(and(...conditions)).get();
+		if (!row) throw new BizError(t('mailDetailNotFound'), 404);
+		row.isStar = row.starId == null ? 0 : 1;
+		await this.emailAddAtt(c, [row]);
+		return row;
 	},
 
 	async emailAddAtt(c, list) {
@@ -1408,20 +1486,14 @@ const emailService = {
 
 		if (emailIds.length > 0) {
 
-			const attList = await attService.selectByEmailIds(c, emailIds);
-			await attService.withUrls(c, attList);
+			const attachments = await attService.selectByEmailIds(c, emailIds, true);
+			const attList = await attService.withUrls(c, attachments.filter(row => row.type === attConst.type.ATT));
 
 			list.forEach(emailRow => {
 				const atts = attList.filter(attRow => attRow.emailId === emailRow.emailId);
 				emailRow.attList = atts;
 			});
-		}
-
-		// 正文里的站内附件换成签名地址
-		for (const item of list) {
-			if (item.content) {
-				item.content = await signAttContent(c.env, item.content);
-			}
+			await attService.signMessageContents(c, list, { attachments });
 		}
 
 		// 完整邮件查询：给附件后，把正文外链图改成 /proxy?url=。
@@ -1472,7 +1544,7 @@ const emailService = {
 	},
 
 	async batchDelete(c, params) {
-		let { sendName, sendEmail, toEmail, subject, startTime, endTime, type  } = params
+		const { sendName, sendEmail, toEmail, subject, startTime, endTime, type } = params;
 
 		// 只填通配符（如 %、_）等于匹配全部邮件，直接拒绝，避免误删整个邮件库
 		const onlyWildcard = value => typeof value === 'string' && value.trim() !== '' && /^[%_\s]+$/.test(value);
@@ -1480,30 +1552,28 @@ const emailService = {
 			throw new BizError(t('paramError'));
 		}
 
-		let right = type === 'left' || type === 'include'
-		let left = type === 'include'
-
-		const conditions = []
-
-		if (sendName) {
-			conditions.push(like(email.name,`${left ? '%' : ''}${sendName}${right ? '%' : ''}`))
+		if (type !== undefined && !['eq', 'left', 'include'].includes(type)) {
+			throw new BizError(t('paramError'), 400);
+		}
+		const conditions = [];
+		for (const [column, value] of [[email.name, sendName], [email.subject, subject], [email.sendEmail, sendEmail], [email.toEmail, toEmail]]) {
+			if (!value?.trim()) continue;
+			if (type === 'left' || type === 'include') {
+				const literal = value.replace(/[!%_]/g, '!$&');
+				const pattern = `${type === 'include' ? '%' : ''}${literal}%`;
+				conditions.push(sql`${column} LIKE ${pattern} ESCAPE '!'`);
+			} else {
+				conditions.push(sql`${column} COLLATE NOCASE = ${value}`);
+			}
 		}
 
-		if (subject) {
-			conditions.push(like(email.subject,`${left ? '%' : ''}${subject}${right ? '%' : ''}`))
-		}
-
-		if (sendEmail) {
-			conditions.push(like(email.sendEmail,`${left ? '%' : ''}${sendEmail}${right ? '%' : ''}`))
-		}
-
-		if (toEmail) {
-			conditions.push(like(email.toEmail,`${left ? '%' : ''}${toEmail}${right ? '%' : ''}`))
-		}
-
-		if (startTime && endTime) {
+		if (startTime || endTime) {
+			const valid = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value);
+			if (!valid(startTime) || !valid(endTime) || startTime >= endTime) {
+				throw new BizError(t('paramError'), 400);
+			}
 			conditions.push(gte(email.createTime,`${startTime}`))
-			conditions.push(lte(email.createTime,`${endTime}`))
+			conditions.push(lt(email.createTime,`${endTime}`))
 		}
 
 		if (conditions.length === 0) {

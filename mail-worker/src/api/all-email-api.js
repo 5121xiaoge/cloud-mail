@@ -21,3 +21,7 @@ app.get('/allEmail/latest', async (c) => {
 	const list = await emailService.allEmailLatest(c, c.req.query());
 	return c.json(result.ok(list));
 })
+
+app.get('/allEmail/detail', async (c) => {
+	return c.json(result.ok(await emailService.detail(c, c.req.query())));
+})

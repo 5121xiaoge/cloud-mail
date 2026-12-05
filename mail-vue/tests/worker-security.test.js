@@ -60,12 +60,14 @@ test('attachment links are signed, expire and are bound to their key', async () 
 test('email content placeholders are replaced with signed attachment links', async () => {
     const env = { jwt_secret: crypto.randomUUID() };
     const html = '<img src="{{domain}}attachments/a.png"><img src="{{domain}}attachments/a.png"><a href="https://x.test">x</a>';
-    const signed = await signAttContent(env, html);
+    const allowedKeys = ['attachments/a.png'];
+    const signed = await signAttContent(env, html, { allowedKeys });
     assert.equal(signed.includes('{{domain}}'), false);
     const src = signed.match(/src="([^"]+)"/)[1].replace(/&amp;/g, '&');
     const url = new URL(src, 'https://mail.example.test');
     assert.equal(await verifyAttLink(env, 'attachments/a.png', url.searchParams), true);
-    const kept = await signAttContent(env, html, { keepPlaceholder: true });
+    const kept = await signAttContent(env, html, { allowedKeys, keepPlaceholder: true });
     assert.match(kept, /src="\{\{domain\}\}attachments\/a\.png\?exp=\d+&amp;sig=/);
     assert.equal(await signAttContent(env, '<p>plain</p>'), '<p>plain</p>');
+    assert.doesNotMatch(await signAttContent(env, html, { allowedKeys: [] }), /[?&]sig=/);
 });

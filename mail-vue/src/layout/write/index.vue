@@ -181,6 +181,7 @@ import {escapeHtml, parseEmailHtml} from '@/utils/email-html.js';
 import {Icon} from "@iconify/vue";
 import {useUserStore} from "@/store/user.js";
 import {emailSend} from "@/request/email.js";
+import {prepareSendRequest} from '@/utils/send-request.js'
 import {isEmail} from "@/utils/verify-utils.js";
 import {useAccountStore} from "@/store/account.js";
 import {useEmailStore} from "@/store/email.js";
@@ -468,6 +469,7 @@ function chooseFile() {
 }
 
 async function sendEmail() {
+  if (isComposeLocked()) return
   hideEmptyCcBcc()
 
   if (form.receiveEmail.length === 0) {
@@ -501,15 +503,10 @@ async function sendEmail() {
     return
   }
 
-  if (sending) {
-    ElMessage({
-      message: t('sendingErrorMsg'),
-      type: 'error',
-      plain: true,
-    })
-    return
-  }
-
+  const userId = userStore.user.userId
+  const draftId = form.draftId
+  const draftDb = draftId ? db.value : null
+  const isCurrent = () => userStore.user.userId === userId && form.draftId === draftId
   percentMessage = ElMessage({
     message: () => h(sendPercent, {value: percent.value, desc: t('sending')}),
     dangerouslyUseHTMLString: true,
@@ -522,70 +519,101 @@ async function sendEmail() {
 
   show.value = false
 
-  emailSend(form, (e) => {
-    percent.value = Math.round((e.loaded * 98) / e.total)
-  }).then(result => {
+  let request
+  try {
+    let result
+    try {
+      request = await prepareSendRequest(form, userId)
+      result = await emailSend(request.payload, (e) => {
+        if (e.total) percent.value = Math.round((e.loaded * 98) / e.total)
+      })
+    } catch (e) {
+      const rejected = e.code === 501 || (typeof e.code === 'number' && e.code >= 400 && e.code < 500 && ![401, 409].includes(e.code))
+      if (rejected) request?.complete()
+      const statusUnknown = request && !rejected && e.code !== 401
+      ElNotification({
+        title: t(statusUnknown ? 'sendOutcomePending' : 'sendFailMsg'),
+        type: statusUnknown || e.code === 403 ? 'warning' : 'error',
+        message: statusUnknown ? t('sendRetrySame') : e.message,
+        position: 'bottom-right'
+      })
+      if (e.code === 401) {
+        localStorage.removeItem('token')
+        router.replace('/login')
+      }
+      if (isCurrent()) {
+        if (statusUnknown) restoreComposeBody(request.payload)
+        show.value = true
+      }
+      return
+    }
     const emailList = Array.isArray(result) ? result : result.emails
-    const email = emailList[0]
-    emailList.forEach(item => {
-      emailStore.sendScroll?.addItem(item)
-    })
+    const accepted = result.acceptedCount ?? emailList.length
+    const uncertain = result.uncertainRecipients || []
+    if (!uncertain.length) request.complete()
 
-    userStore.refreshUserInfo();
-    addRecipientRecord();
-
-    if (result.failedRecipients?.length) {
+    if (uncertain.length || result.recordWarning) {
+      ElNotification({
+        title: t(uncertain.length ? 'sendOutcomeUnknown' : 'sendRecordWarning'),
+        type: 'warning',
+        message: uncertain.length ? uncertain.join(', ') : undefined,
+        position: 'bottom-right',
+        duration: 0,
+      })
+    }
+    if (!isCurrent()) return
+    if (uncertain.length) {
+      // Preserve the original payload (and its request ID) when delivery is unknown.
+      restoreComposeBody(request.payload)
+      show.value = true
+      if (draftId) draftStore.setDraft = {...toRaw(form)}
+    } else if (result.failedRecipients?.length) {
       form.receiveEmail = result.failedRecipients
       show.value = true
       ElNotification({
-        title: t('partialSendMsg', {count: emailList.length, failed: result.failedRecipients.length}),
+        title: t('partialSendMsg', {count: accepted, failed: result.failedRecipients.length}),
         type: 'warning',
         message: result.error,
         position: 'bottom-right'
       })
-      return
+    } else {
+      if (!result.recordWarning) ElNotification({
+        title: t('sendSuccessMsg'),
+        type: "success",
+        message: h('span', {style: 'color: teal'}, request.payload.subject),
+        position: 'bottom-right'
+      })
+      show.value = false
+      resetForm()
+      if (draftDb) {
+        try {
+          await draftDb.transaction('rw', draftDb.draft, draftDb.att, async () => {
+            await draftDb.draft.delete(draftId)
+            await draftDb.att.delete(draftId)
+          })
+          draftStore.refreshList++
+        } catch {
+          ElMessage({message: t('sentDraftCleanupFailed'), type: 'warning', plain: true})
+        }
+      }
     }
-
-    ElNotification({
-      title: t('sendSuccessMsg'),
-      type: "success",
-      message: h('span', {style: 'color: teal'}, email.subject),
-      position: 'bottom-right'
-    })
-
-    if (form.draftId) {
-      form.subject = ''
-      form.content = ''
-      form.receiveEmail = []
-      draftStore.setDraft = {...toRaw(form)}
-    }
-
-    show.value = false
-    resetForm();
-  }).catch((e) => {
-    ElNotification({
-      title: t('sendFailMsg'),
-      type: e.code === 403 ? 'warning' : 'error',
-      message: h('span', {style: 'color: teal'}, e.message),
-      position: 'bottom-right'
-    })
-    if (e.code === 401) {
-      localStorage.removeItem('token');
-      router.replace('/login');
-    }
-    show.value = true
-    addRecipientRecord();
-  }).finally(() => {
+    userStore.refreshUserInfo()
+    addRecipientRecord(request.payload)
+    emailList.forEach(item => emailStore.sendScroll?.addItem(item))
+    if (result.replay || result.recordWarning) emailStore.sendScroll?.refreshList(true)
+  } catch {
+    console.warn('Could not refresh the compose view')
+  } finally {
     percentMessage.close()
     percent.value = 0
     sending = false
-  })
+  }
 }
 
-function addRecipientRecord() {
+function addRecipientRecord(message) {
   const seen = new Set()
   const addresses = []
-  for (const email of [...form.receiveEmail, ...form.ccEmail, ...form.bccEmail]) {
+  for (const email of [...message.receiveEmail, ...message.ccEmail, ...message.bccEmail]) {
     const key = String(email).trim().toLowerCase()
     if (!key || seen.has(key)) continue
     seen.add(key)
@@ -600,6 +628,12 @@ function addRecipientRecord() {
   writerStore.sendRecipientRecord = writerStore.sendRecipientRecord.slice(0, 500);
 }
 
+function isComposeLocked() {
+  if (!sending) return false
+  ElMessage({message: t('sendingErrorMsg'), type: 'warning', plain: true})
+  return true
+}
+
 function resetForm() {
   form.receiveEmail = []
   form.ccEmail = []
@@ -608,6 +642,7 @@ function resetForm() {
   showBcc.value = false
   form.subject = ''
   form.content = ''
+  form.text = ''
   form.manyType = 'together'
   form.attachments = []
   form.sendType = ''
@@ -622,8 +657,16 @@ function resetForm() {
 }
 
 function change(content, text) {
+  if (sending) return
   form.content = content;
   form.text = text
+}
+
+function restoreComposeBody(message) {
+  form.content = message.content || ''
+  form.text = message.text || ''
+  defValue.value = form.content
+  editor.value?.setContent(defValue.value)
 }
 
 function focusChange() {
@@ -632,6 +675,7 @@ function focusChange() {
 }
 
 function openForward(email) {
+  if (isComposeLocked()) return
   resetForm();
 
   email.subject = email.subject || ''
@@ -658,7 +702,7 @@ function openForward(email) {
 }
 
 function openReply(email) {
-
+  if (isComposeLocked()) return
   resetForm();
 
   email.subject = email.subject || ''
@@ -705,6 +749,7 @@ function formatImage(content) {
 }
 
 function open() {
+  if (isComposeLocked()) return
   if (!accountStore.currentAccount?.email) {
     form.sendEmail = userStore.user.email;
     form.accountId = userStore.user.account.accountId;
@@ -719,6 +764,7 @@ function open() {
 }
 
 function openDraft(draft) {
+  if (isComposeLocked()) return
   Object.assign(form, {...draft, manyType: draft.manyType || 'together'})
   form.ccEmail = draft.ccEmail || []
   form.bccEmail = draft.bccEmail || []
@@ -727,8 +773,7 @@ function openDraft(draft) {
   }
   showCc.value = form.ccEmail.length > 0
   showBcc.value = form.bccEmail.length > 0
-  defValue.value = ''
-  setTimeout(() => defValue.value = form.content)
+  restoreComposeBody(draft)
   show.value = true;
   nextTick(() => editor.value?.focus())
 }

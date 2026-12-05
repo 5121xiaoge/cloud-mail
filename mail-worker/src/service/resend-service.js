@@ -1,4 +1,4 @@
-import emailService from './email-service';
+import resendEvents from './resend-event-service';
 import { emailConst } from '../const/entity-const';
 import BizError from '../error/biz-error';
 import cryptoUtils from '../utils/crypto-utils';
@@ -11,7 +11,7 @@ const resendService = {
 		const secret = c.env.resend_webhook_secret;
 
 		if (!secret) {
-			return;
+			return false;
 		}
 
 		const id = c.req.header('svix-id');
@@ -41,51 +41,44 @@ const resendService = {
 		if (!valid) {
 			throw new BizError('Invalid webhook signature', 401);
 		}
+		return true;
 	},
 
-	async webhooks(c, body) {
-
+	async webhooks(c, body, verified) {
+		const id = body?.data?.email_id;
+		if (typeof id !== 'string' || !id || id.length > 128) return true;
+		const status = emailConst.status;
+		const inProgress = [status.SENT, status.DELAYED];
 		const params = {
-			resendEmailId: body.data.email_id,
-			status: emailConst.status.SENT
+			resendEmailId: id,
+			from: inProgress,
+			message: null,
+		};
+		switch (body.type) {
+			case 'email.delivered':
+				params.status = status.DELIVERED;
+				break;
+			case 'email.delivery_delayed':
+				params.status = status.DELAYED;
+				params.from = [status.SENT];
+				break;
+			case 'email.bounced':
+				params.status = status.BOUNCED;
+				params.from = [...inProgress, status.DELIVERED];
+				params.message = JSON.stringify(body.data.bounce ?? null);
+				break;
+			case 'email.failed':
+				params.status = status.FAILED;
+				params.message = body.data.failed?.reason ?? null;
+				break;
+			case 'email.complained':
+				params.status = status.COMPLAINED;
+				params.from = [...inProgress, status.DELIVERED, status.BOUNCED, status.FAILED];
+				break;
+			default:
+				return true;
 		}
-
-		if (body.type === 'email.delivered') {
-			params.status = emailConst.status.DELIVERED
-			params.message = null
-		}
-
-		if (body.type === 'email.complained') {
-			params.status = emailConst.status.COMPLAINED
-			params.message = null
-		}
-
-		if (body.type === 'email.bounced') {
-			let bounce = body.data.bounce
-			bounce = JSON.stringify(bounce);
-			params.status = emailConst.status.BOUNCED
-			params.message = bounce
-		}
-
-		if (body.type === 'email.delivery_delayed') {
-			params.status = emailConst.status.DELAYED
-			params.message = null
-		}
-
-		if (body.type === 'email.failed') {
-			params.status = emailConst.status.FAILED
-			params.message = body.data.failed.reason
-		}
-
-		const emailRow = await emailService.updateEmailStatus(c, params)
-
-		if (!emailRow) {
-			// 未知邮件事件（如历史数据、重复投递、测试事件）：记录日志后正常返回，
-			// 避免 Resend 因连续收到 500 而熔断关闭 Webhook
-			console.warn(`resend webhook: unknown email_id ${params.resendEmailId}, type ${body.type}`);
-			return;
-		}
-
+		return resendEvents.record(c, params, verified);
 	}
 }
 

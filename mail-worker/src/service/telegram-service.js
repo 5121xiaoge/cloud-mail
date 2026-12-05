@@ -13,7 +13,7 @@ import emailTextTemplate from '../template/email-text';
 import emailHtmlTemplate from '../template/email-html';
 import domainUtils from "../utils/domain-utils";
 import proxyService from './proxy-service';
-import { signAttContent } from '../utils/att-sign';
+import attService from './att-service';
 
 const telegramService = {
 
@@ -34,7 +34,8 @@ const telegramService = {
 
 			if (emailRow.content) {
 				// Telegram 网页预览：外链图改成 /proxy?url=，避免暴露打开者 IP。
-				const html = await proxyService.rewriteHtml(c, await signAttContent(c.env, emailRow.content));
+				await attService.signMessageContents(c, [emailRow]);
+				const html = await proxyService.rewriteHtml(c, emailRow.content);
 				const { r2Domain } = await settingService.query(c);
 				return emailHtmlTemplate(html || '', r2Domain)
 			} else {

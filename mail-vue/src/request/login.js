@@ -1,7 +1,7 @@
 import http from '@/axios/index.js';
 
 export function login(email, password, token) {
-    return http.post('/login', {email, password, token})
+    return http.post('/login', {email, password, token}, {noMsg: true})
 }
 
 export function logout() {

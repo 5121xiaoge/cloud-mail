@@ -86,15 +86,19 @@ export async function attAccessAllowed(env, key, params) {
 
 // 把正文中的 {{domain}}attachments/xxx 换成签名地址。
 // keepPlaceholder=true 时保留 {{domain}} 前缀只追加签名参数，供开放 API、Webhook 等仍自行替换域名的调用方使用。
-export async function signAttContent(env, html, { keepPlaceholder = false } = {}) {
-	if (typeof html !== 'string' || !html.includes('{{domain}}attachments/') || !attAuthEnabled(env)) {
+export async function signAttContent(env, html, { keepPlaceholder = false, allowedKeys = [] } = {}) {
+	if (typeof html !== 'string' || !html.includes('{{domain}}attachments/')) {
 		return html;
 	}
-	const keys = [...new Set([...html.matchAll(PLACEHOLDER)].map(match => match[1]))];
+	const allowed = new Set(allowedKeys);
+	const keys = [...new Set([...html.matchAll(PLACEHOLDER)].map(match => match[1]))].filter(key => allowed.has(key));
 	const exp = linkExpiry();
-	const signed = new Map(await Promise.all(keys.map(async key => [key, await sign(env, key, exp)])));
+	const signed = attAuthEnabled(env)
+		? new Map(await Promise.all(keys.map(async key => [key, await sign(env, key, exp)])))
+		: null;
 	return html.replace(PLACEHOLDER, (match, key) => {
-		const query = `?exp=${exp}&amp;sig=${signed.get(key)}`;
+		if (!allowed.has(key)) return '#';
+		const query = signed ? `?exp=${exp}&amp;sig=${signed.get(key)}` : '';
 		return keepPlaceholder ? `{{domain}}${key}${query}` : `${'/' + key.split('/').map(encodeURIComponent).join('/')}${query}`;
 	});
 }

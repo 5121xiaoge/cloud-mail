@@ -8,6 +8,8 @@ import {websiteConfig} from "@/request/setting.js";
 import i18n from "@/i18n/index.js";
 
 export async function init() {
+    // 从旧版本升级时清除曾经持久化的邮件正文与附件地址。
+    localStorage.removeItem('email');
     document.title = '\u200B'
 
     const settingStore = useSettingStore();

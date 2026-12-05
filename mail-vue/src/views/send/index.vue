@@ -58,11 +58,7 @@ function changeTimeSort() {
 }
 
 function jumpContent(email) {
-  emailStore.contentData.email = email
-  emailStore.contentData.delType = 'logic'
-  emailStore.contentData.showStar = true
-  emailStore.contentData.showReply = true
-  router.push({name: 'content', params: {mailbox: 'sent'}})
+  router.push({name: 'content', params: {mailbox: 'sent', emailId: email.emailId}})
 }
 
 function addStar(email) {
@@ -76,7 +72,7 @@ function cancelStar(email) {
 function getEmailList(emailId, size, signal) {
   const accountId =  accountStore.currentAccountId;
   const allReceive = accountStore.currentAccount.allReceive;
-  return emailList(accountId, allReceive, emailId, params.timeSort, size, 1, signal, 1, sendStore.searchParams).then(data => {
+  return emailList(accountId, allReceive, emailId, params.timeSort, size, 1, signal, 0, sendStore.searchParams).then(data => {
     if (data.latestEmail) {
       data.latestEmail.reqAccountId = accountId;
       data.latestEmail.allReceive = allReceive;

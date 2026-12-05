@@ -92,6 +92,17 @@ test('penalty level resets 24 hours after the last lock ends', async () => {
     assert.equal((await fail(ctx, email, 5)).message, 'locked:15m');
 });
 
+test('a recent failed login preserves the count without extending penalty memory', async () => {
+    const ctx = setup();
+    const email = 'admin@example.test';
+    await fail(ctx, email, 5);
+    ctx.clock.now += 15 * MINUTE + 24 * HOUR - 30;
+    assert.equal(await fail(ctx, email), null);
+    ctx.clock.now += 31;
+    assert.equal(await fail(ctx, email, 3), null);
+    assert.equal((await fail(ctx, email)).message, 'locked:15m');
+});
+
 test('successful login clears the pair record and its penalty level', async () => {
     const ctx = setup();
     const email = 'admin@example.test';

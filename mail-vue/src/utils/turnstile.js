@@ -8,12 +8,13 @@ export function loadTurnstile() {
         const script = document.createElement('script')
         script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
         script.async = true
-        script.onload = () => window.turnstile ? resolve(window.turnstile) : reject(new Error('turnstile unavailable'))
-        script.onerror = () => {
+        const rejectLoad = () => {
             loading = null
             script.remove()
             reject(new Error('turnstile load failed'))
         }
+        script.onload = () => window.turnstile ? resolve(window.turnstile) : rejectLoad()
+        script.onerror = rejectLoad
         document.head.appendChild(script)
     })
     return loading

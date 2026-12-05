@@ -5,11 +5,10 @@ import BizError from '../error/biz-error';
 import { and, desc, eq, lt, sql, inArray } from 'drizzle-orm';
 import email from '../entity/email';
 import { emailListColumns, emailBriefColumns } from '../lib/email-list-columns';
-import { isDel } from '../const/entity-const';
+import { attConst, isDel } from '../const/entity-const';
 import attService from "./att-service";
 import { t } from '../i18n/i18n'
 import proxyService from './proxy-service';
-import { signAttContent } from '../utils/att-sign';
 const starService = {
 
 	async add(c, params, userId) {
@@ -67,16 +66,13 @@ const starService = {
 
 		if (full) {
 			const emailIds = list.map(item => item.emailId);
-			const attsList = emailIds.length ? await attService.selectByEmailIds(c, emailIds) : [];
+			const attachments = emailIds.length ? await attService.selectByEmailIds(c, emailIds, true) : [];
+			const attsList = attachments.filter(row => row.type === attConst.type.ATT);
 			await attService.withUrls(c, attsList);
 			list.forEach(emailRow => {
 				emailRow.attList = attsList.filter(attsRow => attsRow.emailId === emailRow.emailId);
 			});
-			for (const item of list) {
-				if (item.content) {
-					item.content = await signAttContent(c.env, item.content);
-				}
-			}
+			await attService.signMessageContents(c, list, { attachments });
 			// 星标完整查询同样走图片代理改写。
 			await proxyService.rewriteList(c, list);
 		} else {

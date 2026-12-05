@@ -11,6 +11,7 @@
                :show-unread="true"
                actionLeft="4px"
                @jump="jumpContent"
+               @list-ready="onListReady"
   >
     <template #first>
       <button type="button" class="icon-button" :aria-label="$t('sortTime')" :title="$t('sortTime')" @click="changeTimeSort">
@@ -71,18 +72,14 @@ function changeTimeSort() {
 }
 
 function jumpContent(email) {
-  emailStore.contentData.email = email
-  emailStore.contentData.delType = 'logic'
-  emailStore.contentData.showUnread = true
-  emailStore.contentData.showStar = true
-  emailStore.contentData.showReply = true
-  router.push({name: 'content', params: {mailbox: 'inbox'}})
+  router.push({name: 'content', params: {mailbox: 'inbox', emailId: email.emailId}})
 }
 
 let disposed = false
 let pullTimer
 let pulling = false
 let pullAgain = false
+let waitingForList = false
 onUnmounted(() => { disposed = true; window.clearTimeout(pullTimer); inboxWs.stop() })
 
 function scheduleLatest() {
@@ -90,18 +87,28 @@ function scheduleLatest() {
   pullTimer = window.setTimeout(pullLatest, 150)
 }
 
+function onListReady() {
+  if (waitingForList) {
+    waitingForList = false
+    scheduleLatest()
+  }
+}
+
 async function pullLatest() {
   if (pulling) { pullAgain = true; return }
-  if (disposed || route.name !== 'email' || scroll.value.firstLoad) return
+  if (disposed || route.name !== 'email' || !isAutoRefreshEnabled(settingStore.settings.autoRefresh)) return
+  const accountId = accountStore.currentAccountId
+  if (accountId !== scroll.value?.latestEmail?.reqAccountId) {
+    waitingForList = true
+    return
+  }
   const search = emailStore.searchParams
   if (search.text || search.startDate || search.endDate) {
     scroll.value.refreshList()
     return
   }
-  const accountId = accountStore.currentAccountId
   const allReceive = accountStore.currentAccount.allReceive
   const timeSort = params.timeSort
-  if (accountId !== scroll.value.latestEmail?.reqAccountId) return
   pulling = true
   try {
     let list
@@ -110,6 +117,10 @@ async function pullLatest() {
       list = await emailLatest(cursor?.emailId || 0, accountId, allReceive, cursor?.deliveryId)
       if (disposed || route.name !== 'email' || accountId !== accountStore.currentAccountId ||
           timeSort !== params.timeSort || allReceive !== accountStore.currentAccount.allReceive) return
+      if (scroll.value.latestEmail !== cursor) {
+        pullAgain = true
+        return
+      }
       for (const email of list) {
         email.reqAccountId = accountId
         email.allReceive = allReceive
@@ -138,7 +149,7 @@ function cancelStar(email) {
 function getEmailList(emailId, size, signal) {
   const accountId =  accountStore.currentAccountId;
   const allReceive = accountStore.currentAccount.allReceive;
-  return emailList(accountId, allReceive, emailId, params.timeSort, size, 0, signal, 1, emailStore.searchParams).then(data => {
+  return emailList(accountId, allReceive, emailId, params.timeSort, size, 0, signal, 0, emailStore.searchParams).then(data => {
     if (data.latestEmail) {
       data.latestEmail.reqAccountId = accountId;
       data.latestEmail.allReceive = allReceive;

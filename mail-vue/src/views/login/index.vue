@@ -156,6 +156,11 @@
             </el-input>
             <div class="caps-tip" v-if="capsLock" role="status">{{ $t('loginPage.capsLockOn') }}</div>
           </div>
+          <div v-if="needsVerification" class="field">
+            <div ref="verifyContainer" :aria-label="$t('botVerifyMsg')"></div>
+            <p v-if="verifyError" role="status">{{ $t('loadFailed') }}</p>
+            <el-button v-if="verifyError" native-type="button" @click="verifyRetry++">{{ $t('retry') }}</el-button>
+          </div>
           <el-button class="submit-btn" type="primary" native-type="submit" size="large" :loading="loginLoading">
             {{ $t('loginBtn') }}
           </el-button>
@@ -191,6 +196,7 @@ import {loginUserInfo} from "@/request/my.js";
 import {permsToRouter} from "@/perm/perm.js";
 import {useI18n} from "vue-i18n";
 import {setExtend} from "@/utils/day.js";
+import {loadTurnstile} from '@/utils/turnstile.js';
 
 const SUFFIX_STORAGE_KEY = 'login-domain-suffix'
 
@@ -202,6 +208,43 @@ const settingStore = useSettingStore();
 const loginLoading = ref(false)
 const capsLock = ref(false)
 const loginPwdRef = ref()
+const verifyRequired = ref(false)
+const verifyContainer = ref(null)
+const verifyToken = ref('')
+const verifyError = ref(false)
+const verifyRetry = ref(0)
+const needsVerification = computed(() => verifyRequired.value || settingStore.settings.loginVerify === 0)
+
+watch(() => [verifyContainer.value, settingStore.settings.siteKey, verifyRetry.value], async ([container, sitekey], _, onCleanup) => {
+  verifyToken.value = ''
+  verifyError.value = false
+  if (!container) return
+  let live = true
+  let api, widget
+  onCleanup(() => {
+    live = false
+    if (widget !== undefined) api.remove(widget)
+  })
+  try {
+    if (!sitekey) throw new Error('Missing site key')
+    api = await loadTurnstile()
+    if (!live) return
+    widget = api.render(container, {
+      sitekey,
+      size: 'flexible',
+      callback: token => { if (live) verifyToken.value = token },
+      'expired-callback': () => { if (live) verifyToken.value = '' },
+      'error-callback': () => {
+        if (live) {
+          verifyToken.value = ''
+          verifyError.value = true
+        }
+      },
+    })
+  } catch {
+    if (live) verifyError.value = true
+  }
+}, { flush: 'post' })
 const year = new Date().getFullYear()
 
 const features = [
@@ -323,11 +366,21 @@ const submit = () => {
     showError(t('emptyPwdMsg'))
     return
   }
+  if (needsVerification.value && !verifyToken.value) {
+    showError(t('botVerifyMsg'))
+    return
+  }
 
   loginLoading.value = true
-  login(email, form.password).then(async data => {
+  login(email, form.password, verifyToken.value).then(async data => {
     await saveToken(data.token)
-  }).catch(() => {
+  }).catch(error => {
+    if (error?.code === 428) {
+      verifyRequired.value = true
+      return
+    }
+    showError(error?.response ? t('networkErrorMsg') : (error?.message || t('loadFailed')))
+    if (needsVerification.value) verifyRetry.value++
     form.password = ''
     nextTick(() => loginPwdRef.value?.focus())
   }).finally(() => {

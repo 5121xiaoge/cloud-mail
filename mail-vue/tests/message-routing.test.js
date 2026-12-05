@@ -11,35 +11,28 @@ const routesNode = babelParse(routerSource, { sourceType: 'module' }).program.bo
 const routes = new Function(`return (${routerSource.slice(routesNode.start, routesNode.end)});`)();
 const router = createRouter({ history: createMemoryHistory(), routes });
 
-for (const [view, mailbox, delType] of [
-    ['email', 'inbox', 'logic'],
-    ['send', 'sent', 'logic'],
-    ['star', 'starred', 'logic'],
-    ['all-email', 'all-mail', 'physics'],
+for (const [view, mailbox] of [
+    ['email', 'inbox'],
+    ['send', 'sent'],
+    ['star', 'starred'],
+    ['all-email', 'all-mail'],
 ]) {
     test(`${view} opens the registered detail route in its own mailbox`, () => {
         const { descriptor } = parse(readFileSync(new URL(`../src/views/${view}/index.vue`, import.meta.url), 'utf8'));
         const script = descriptor.scriptSetup.content;
         const handler = babelParse(script, { sourceType: 'module' }).program.body
             .find(node => node.type === 'FunctionDeclaration' && node.id.name === 'jumpContent');
-        const message = { emailId: 1, content: '<p>Fixture message</p>', attList: [] };
-        const emailStore = { contentData: {}, toContentEmail: email => email };
+        const message = { emailId: 1, subject: 'Fixture message' };
         let resolved;
-        const jumpContent = new Function('emailStore', 'router',
+        const jumpContent = new Function('router',
             `${script.slice(handler.start, handler.end)}; return jumpContent;`)(
-            emailStore, { push: target => { resolved = router.resolve(target); } },
+            { push: target => { resolved = router.resolve(target); } },
         );
         jumpContent(message);
         assert.equal(resolved.name, 'content');
-        assert.equal(resolved.path, `/${mailbox}/messages`);
+        assert.equal(resolved.path, `/${mailbox}/messages/1`);
         assert.equal(resolved.params.mailbox, mailbox);
-        assert.equal(emailStore.contentData.email, message);
-        assert.equal(emailStore.contentData.delType, delType);
-        if (view === 'email') assert.equal(emailStore.contentData.showUnread, true);
-        if (view === 'all-email') {
-            assert.equal(emailStore.contentData.showReply, false);
-            assert.equal(emailStore.contentData.showStar, false);
-        }
+        assert.equal(router.resolve(resolved.path).params.emailId, '1');
     });
 }
 

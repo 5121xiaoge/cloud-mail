@@ -28,15 +28,11 @@ const scroll = ref({})
 const emailStore = useEmailStore();
 
 function jumpContent(email) {
-  emailStore.contentData.email = emailStore.toContentEmail(email)
-  emailStore.contentData.delType = 'logic'
-  emailStore.contentData.showStar = true
-  emailStore.contentData.showReply = true
-  router.push({name: 'content', params: {mailbox: 'starred'}})
+  router.push({name: 'content', params: {mailbox: 'starred', emailId: email.emailId}})
 }
 
-function getEmailList(emailId, size) {
-  return emailStore.fetchList(full => starList(emailId, size, full))
+function getEmailList(emailId, size, signal) {
+  return starList(emailId, size, signal)
 }
 
 function cancelStar(email) {

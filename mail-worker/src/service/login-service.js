@@ -252,6 +252,7 @@ const loginService = {
 			const { loginVerify, loginVerifyCount = 1 } = await settingService.query(c);
 			if (loginVerify === settingConst.loginVerify.OPEN ||
 				(loginVerify === settingConst.loginVerify.COUNT && !await verifyRecordService.consumeLoginAttempt(c, loginVerifyCount))) {
+				if (!token) throw new BizError(t('emptyBotToken'), 428);
 				await turnstileService.verify(c, token);
 			}
 		}

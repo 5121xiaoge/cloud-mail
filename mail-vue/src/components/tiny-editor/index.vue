@@ -19,7 +19,8 @@ import {useZIndex} from 'element-plus'
 defineExpose({
   clearEditor,
   focus,
-  getContent
+  getContent,
+  setContent
 })
 
 const props = defineProps({
@@ -80,12 +81,7 @@ onBeforeUnmount(() => {
   destroyEditor();
 });
 
-watch(() => props.defValue, (newValue) => {
-  content.value = newValue;
-  if (editor.value && editor.value.getContent() !== newValue) {
-    editor.value.setContent(newValue);
-  }
-});
+watch(() => props.defValue, setContent);
 
 watch(() => [uiStore.dark, settingStore.lang], () => {
   content.value = getContent();
@@ -102,9 +98,13 @@ const language = computed(() => {
 })
 
 function clearEditor() {
-  content.value = '';
-  if (editor.value) {
-    editor.value.setContent('');
+  setContent('');
+}
+
+function setContent(value) {
+  content.value = value || '';
+  if (editor.value && editor.value.getContent() !== content.value) {
+    editor.value.setContent(content.value);
   }
 }
 

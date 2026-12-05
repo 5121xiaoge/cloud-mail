@@ -4,18 +4,18 @@
       <button type="button" class="icon-button" :aria-label="$t('back')" :title="$t('back')" @click="handleBack">
         <Icon icon="material-symbols-light:arrow-back-ios-new" width="20"/>
       </button>
-      <button v-perm="'email:delete'" type="button" class="icon-button" :aria-label="$t('delete')" :title="$t('delete')" @click="handleDelete">
+      <button v-if="hasPerm(allMail ? 'all-email:delete' : 'email:delete')" type="button" class="icon-button" :aria-label="$t('delete')" :title="$t('delete')" @click="handleDelete">
         <Icon icon="uiw:delete" width="16"/>
       </button>
-      <button type="button" class="icon-button" v-if="emailStore.contentData.showStar" :aria-label="$t('star')" :title="$t('star')"
+      <button type="button" class="icon-button" v-if="!allMail" :aria-label="$t('star')" :title="$t('star')"
               :aria-pressed="!!email.isStar" :disabled="starPending" @click="changeStar">
         <Icon v-if="email.isStar" icon="fluent-color:star-16" width="20"/>
         <Icon v-else icon="solar:star-line-duotone" width="18"/>
       </button>
-      <button type="button" class="icon-button" v-if="emailStore.contentData.showReply" v-perm="'email:send'" :aria-label="$t('reply')" :title="$t('reply')" @click="openReply">
+      <button type="button" class="icon-button" v-if="!allMail && hasPerm('email:send')" :aria-label="$t('reply')" :title="$t('reply')" @click="openReply">
         <Icon icon="la:reply" width="21"/>
       </button>
-      <button type="button" class="icon-button" v-if="emailStore.contentData.showReply" v-perm="'email:send'" :aria-label="$t('forward')" :title="$t('forward')" @click="openForward">
+      <button type="button" class="icon-button" v-if="!allMail && hasPerm('email:send')" :aria-label="$t('forward')" :title="$t('forward')" @click="openForward">
         <Icon icon="iconoir:arrow-up-right" width="20"/>
       </button>
     </div>
@@ -38,7 +38,7 @@
                 <div>{{ formatDetailDate(email.createTime) }}</div>
               </div>
             </div>
-            <el-alert v-if="email.status === 3" :closable="false" :title="toMessage(email.message)" class="email-msg" type="error" show-icon />
+            <el-alert v-if="email.status === 3 || email.status === 8" :closable="false" :title="toMessage(email.message) || $t('bounced')" class="email-msg" type="error" show-icon />
             <el-alert v-if="email.status === 4" :closable="false" :title="$t('complained')" class="email-msg" type="warning" show-icon />
             <el-alert v-if="email.status === 5" :closable="false" :title="$t('delayed')" class="email-msg" type="warning" show-icon />
           </div>
@@ -83,13 +83,18 @@
         @close="showPreview = false"
     />
   </div>
+  <div v-else class="detail-state">
+    <el-button @click="handleBack">{{ $t('back') }}</el-button>
+    <p role="status">{{ loading ? $t('loadingMessage') : detailError }}</p>
+    <el-button v-if="detailError && retryable" @click="retryCount++">{{ $t('retry') }}</el-button>
+  </div>
 </template>
 <script setup>
 import ShadowHtml from '@/components/shadow-html/index.vue'
-import {reactive, ref, watch, onMounted, onUnmounted} from "vue";
-import {useRouter} from 'vue-router'
+import {computed, reactive, ref, watch} from "vue";
+import {useRoute, useRouter} from 'vue-router'
 import {ElMessage, ElMessageBox} from 'element-plus'
-import {emailDelete, emailRead} from "@/request/email.js";
+import {emailDelete, emailRead, emailDetail} from "@/request/email.js";
 import {Icon} from "@iconify/vue";
 import {useEmailStore} from "@/store/email.js";
 import {useAccountStore} from "@/store/account.js";
@@ -103,46 +108,71 @@ import {allEmailDelete} from "@/request/all-email.js";
 import {useUiStore} from "@/store/ui.js";
 import {useI18n} from "vue-i18n";
 import {EmailUnreadEnum} from "@/enums/email-enum.js";
+import {hasPerm} from '@/perm/perm.js'
 
 const uiStore = useUiStore();
 const settingStore = useSettingStore();
 const accountStore = useAccountStore();
 const emailStore = useEmailStore();
 const router = useRouter()
-const email = emailStore.contentData.email
-if (!email) router.replace('/inbox')
-else if (!Array.isArray(email.attList)) email.attList = []
+const route = useRoute()
+const allMail = computed(() => route.params.mailbox === 'all-mail')
+const mailboxPath = computed(() => `/${route.params.mailbox || 'inbox'}`)
+const email = ref(null)
+const loading = ref(true)
+const detailError = ref('')
+const retryable = ref(false)
+const retryCount = ref(0)
 const starPending = ref(false)
 const showPreview = ref(false)
 const srcList = reactive([])
 
 const { t } = useI18n()
 watch(() => accountStore.currentAccountId, () => {
-  handleBack()
+  if (!allMail.value) router.replace(mailboxPath.value)
 })
 
-onMounted(() => {
-  if (email && emailStore.contentData.showUnread && email.unread === EmailUnreadEnum.UNREAD) {
-    emailRead([email.emailId]).then(() => {
-      email.unread = EmailUnreadEnum.READ;
-    }).catch(() => {})
+watch(() => [route.params.emailId, route.params.mailbox, retryCount.value], async ([id, mailbox], _, onCleanup) => {
+  email.value = null
+  showPreview.value = false
+  starPending.value = false
+  detailError.value = ''
+  if (!id) {
+    router.replace(mailboxPath.value)
+    return
   }
-})
-
-onUnmounted(() => {
-  emailStore.contentData.showUnread = false;
-})
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  loading.value = true
+  try {
+    const message = await emailDetail(id, mailbox === 'all-mail', controller.signal)
+    if (controller.signal.aborted) return
+    email.value = message
+    if (mailbox === 'inbox' && message.unread === EmailUnreadEnum.UNREAD) {
+      emailRead([message.emailId]).then(() => {
+        message.unread = EmailUnreadEnum.READ
+        emailStore.markListRead(message.emailId)
+      }).catch(() => {})
+    }
+  } catch (error) {
+    if (controller.signal.aborted) return
+    retryable.value = ![401, 403, 404].includes(error?.code)
+    detailError.value = error?.code === 404 ? t('mailDetailNotFound') : t('loadFailed')
+  } finally {
+    if (!controller.signal.aborted) loading.value = false
+  }
+}, { immediate: true })
 
 function openReply() {
-  uiStore.writerRef.openReply(email)
+  uiStore.writerRef.openReply(email.value)
 }
 
 function openForward() {
-  uiStore.writerRef.openForward(email)
+  uiStore.writerRef.openForward(email.value)
 }
 
 function toMessage(message) {
-  try { return message ? JSON.parse(message).message : '' }
+  try { return message ? (JSON.parse(message)?.message || message) : '' }
   catch { return message || '' }
 }
 
@@ -173,59 +203,66 @@ function formateReceive(recipient) {
 }
 
 function changeStar() {
-  if (starPending.value) return
+  const item = email.value
+  if (!item || starPending.value) return
   starPending.value = true
-  if (email.isStar) {
-    email.isStar = 0;
-    starCancel(email.emailId).then(() => {
-      email.isStar = 0;
-      emailStore.cancelStarEmailId = email.emailId
+  if (item.isStar) {
+    item.isStar = 0;
+    starCancel(item.emailId).then(() => {
+      item.isStar = 0;
+      emailStore.cancelStarEmailId = item.emailId
       setTimeout(() => emailStore.cancelStarEmailId = 0)
-      emailStore.starScroll?.deleteEmail([email.emailId])
+      emailStore.starScroll?.deleteEmail([item.emailId])
     }).catch((e) => {
       console.error(e)
-      email.isStar = 1;
-    }).finally(() => { starPending.value = false })
+      item.isStar = 1;
+    }).finally(() => { if (email.value === item) starPending.value = false })
   } else {
-    email.isStar = 1;
-    starAdd(email.emailId).then(() => {
-      email.isStar = 1;
-      emailStore.addStarEmailId = email.emailId
+    item.isStar = 1;
+    starAdd(item.emailId).then(() => {
+      item.isStar = 1;
+      emailStore.addStarEmailId = item.emailId
       setTimeout(() => emailStore.addStarEmailId = 0)
-      emailStore.starScroll?.addItem(email)
+      emailStore.starScroll?.addItem(item)
     }).catch((e) => {
       console.error(e)
-      email.isStar = 0;
-    }).finally(() => { starPending.value = false })
+      item.isStar = 0;
+    }).finally(() => { if (email.value === item) starPending.value = false })
   }
 }
 
 const handleBack = () => {
-  if (window.history.state?.back) router.back()
-  else router.replace('/inbox')
+  if (window.history.state?.back?.split('?')[0] === mailboxPath.value) router.back()
+  else router.replace(mailboxPath.value)
 }
 
 const handleDelete = () => {
+  const id = email.value?.emailId
+  const remove = allMail.value ? allEmailDelete : emailDelete
+  if (!id) return
   ElMessageBox.confirm(t('delEmailConfirm'), {
     confirmButtonText: t('confirm'),
     cancelButtonText: t('cancel'),
     type: 'warning'
   }).then(async () => {
     try {
-      const remove = emailStore.contentData.delType === 'logic' ? emailDelete : allEmailDelete
-      await remove(email.emailId)
+      if (email.value?.emailId !== id) return
+      await remove(id)
       ElMessage({
         message: t('delSuccessMsg'),
         type: 'success',
         plain: true,
       })
-      emailStore.deleteIds = [email.emailId]
-      handleBack()
+      emailStore.deleteIds = [id]
+      if (email.value?.emailId === id) handleBack()
     } catch {}
   }).catch(() => {})
 }
 </script>
 <style scoped lang="scss">
+.detail-state {
+  padding: 1rem;
+}
 .box {
   height: 100%;
   min-width: 0;

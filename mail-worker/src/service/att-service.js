@@ -1,10 +1,11 @@
 import orm from '../entity/orm';
 import { att } from '../entity/att';
-import { and, eq, isNull, inArray, desc } from 'drizzle-orm';
+import email from '../entity/email';
+import { and, eq, isNull, inArray, desc, ne, getTableColumns } from 'drizzle-orm';
 import r2Service from './r2-service';
 import constant from '../const/constant';
 import fileUtils from '../utils/file-utils';
-import { attConst } from '../const/entity-const';
+import { attConst, emailConst, isDel } from '../const/entity-const';
 import { parseHTML } from 'linkedom';
 import { v4 as uuidv4 } from 'uuid';
 import domainUtils from '../utils/domain-utils';
@@ -13,7 +14,9 @@ import { sleep } from '../utils/time-utils';
 import proxyService from './proxy-service';
 import { isDangerousAttType } from '../utils/att-headers';
 import paramUtils from '../utils/param-utils';
-import { attUrl } from '../utils/att-sign';
+import { attUrl, signAttContent } from '../utils/att-sign';
+import BizError from '../error/biz-error';
+import { t } from '../i18n/i18n';
 
 const attService = {
 
@@ -75,9 +78,28 @@ const attService = {
 		return rows;
 	},
 
-	async toImageUrlHtml(c, content) {
+	async signMessageContents(c, messages, { attachments, keepPlaceholder = false } = {}) {
+		const pending = messages.filter(row => row.content?.includes('{{domain}}attachments/'));
+		if (!pending.length) return;
+		const rows = attachments ?? (await Promise.all(
+			paramUtils.chunk(pending.map(row => row.emailId)).map(ids => this.selectByEmailIds(c, ids, true))
+		)).flat();
+		const keysByMessage = new Map();
+		for (const { emailId, key } of rows) {
+			if (!keysByMessage.has(emailId)) keysByMessage.set(emailId, []);
+			keysByMessage.get(emailId).push(key);
+		}
+		await Promise.all(pending.map(async row => {
+			row.content = await signAttContent(c.env, row.content, {
+				keepPlaceholder, allowedKeys: keysByMessage.get(row.emailId) || []
+			});
+		}));
+	},
+
+	async toImageUrlHtml(c, content, userId) {
 
 		const { r2Domain } = await settingService.query(c);
+		const bases = [domainUtils.toOssDomain(r2Domain), c.req?.url ? new URL(c.req.url).origin : null];
 
 		const { document } = parseHTML(content);
 
@@ -115,29 +137,14 @@ const attService = {
 				img.setAttribute('src', proxyUrl);
 			}
 
-			const attKey = this.fromAttSrc(src);
-			const ossDomain = domainUtils.toOssDomain(r2Domain);
-			const fromOss = ossDomain && src && src.startsWith(ossDomain);
-
 			//邮件正文站内图片转cid附件
-			if (fromOss || attKey) {
+			const attKey = this.fromAttSrc(src, bases);
+			if (attKey) {
 
 				const cid = uuidv4().replace(/-/g, '')
 				img.setAttribute('src', 'cid:' + cid);
 
-				const attData = {};
-
-				if (fromOss) {
-					attData.key = src.replace(ossDomain + '/','');
-				}
-
-				if (attKey) {
-					attData.key = attKey;
-				}
-
-				attData.contentId = cid;
-				attData.type = attConst.type.EMBED;
-				imageDataList.push(attData);
+				imageDataList.push({ key: attKey, contentId: cid, type: attConst.type.EMBED });
 
 			}
 
@@ -153,7 +160,12 @@ const attService = {
 
 		//查询已有内嵌url图片信息
 		const keys = [...new Set(imageDataList.filter(item => !item.content).map(item => item.key))];
-		const dbImageList  = await this.selectOneByKeys(c, keys);
+		const dbImageList = await this.selectOwnedByKeys(c, keys, userId);
+		const owned = new Map();
+		for (const row of dbImageList) {
+			if (!owned.has(row.key)) owned.set(row.key, row);
+		}
+		if (keys.some(key => !owned.has(key))) throw new BizError(t('inlineAttachmentUnavailable'), 400);
 
 		//设置给当前附件
 		await Promise.all(imageDataList.map(async image => {
@@ -161,10 +173,7 @@ const attService = {
 				return;
 			}
 
-			const dbImage = dbImageList.find(dbImage => image.key === dbImage.key);
-			if (!dbImage) {
-				return;
-			}
+			const dbImage = owned.get(image.key);
 
 			image.size = dbImage.size;
 			image.filename = dbImage.filename;
@@ -172,14 +181,10 @@ const attService = {
 			image.contentType = dbImage.mimeType;
 
 			const obj = await r2Service.getObj(c, image.key);
-			if (!obj) {
-				return;
-			}
+			if (!obj) throw new BizError(t('inlineAttachmentUnavailable'), 400);
 
 			image.content = obj instanceof ArrayBuffer ? obj : await obj.arrayBuffer();
 		}))
-
-		imageDataList = imageDataList.filter(image => image.content);
 
 		return { imageDataList, html: document.toString() };
 	},
@@ -245,11 +250,11 @@ const attService = {
 		await this.removeAttByField(c, att.emailId, emailIds);
 	},
 
-	selectByEmailIds(c, emailIds) {
+	selectByEmailIds(c, emailIds, includeEmbedded = false) {
 		return orm(c).select().from(att).where(
 			and(
 				inArray(att.emailId, emailIds),
-				eq(att.type, attConst.type.ATT)
+				includeEmbedded ? undefined : eq(att.type, attConst.type.ATT)
 			))
 			.all();
 	},
@@ -301,26 +306,34 @@ const attService = {
 		await this.removeAttByField(c, att.accountId, [accountId])
 	},
 
-	selectOneByKeys(c, keys) {
-		if (!keys || keys.length === 0) {
-			return []
-		}
-		return orm(c).select().from(att).where(inArray(att.key, keys)).orderBy(desc(att.attId)).groupBy(att.key).all();
+	async selectOwnedByKeys(c, keys, userId) {
+		if (!keys.length || !Number.isSafeInteger(userId) || userId <= 0) return [];
+		const batches = await Promise.all(paramUtils.chunk(keys).map(batch => orm(c)
+			.select(getTableColumns(att)).from(att)
+			.innerJoin(email, eq(email.emailId, att.emailId))
+			.where(and(inArray(att.key, batch), eq(att.userId, userId), eq(email.userId, userId),
+				eq(email.isDel, isDel.NORMAL), ne(email.status, emailConst.status.SAVING)))
+			.orderBy(desc(att.attId)).all()));
+		return batches.flat();
 	},
 
-	// attachments/、/attachments/、../attachments/ 都收成存储 key。
-	fromAttSrc(src) {
-		if (!src) {
-			return null;
+	// TinyMCE 可能使用相对路径；绝对地址只认可本站与已配置的对象域名。
+	fromAttSrc(src, bases = []) {
+		if (!src) return null;
+		let path = src;
+		if (/^(?:[a-z][\w+.-]*:|\/\/)/i.test(path)) {
+			if (path.startsWith('//')) {
+				const ownSite = bases.find(Boolean);
+				if (!ownSite) return null;
+				path = new URL(ownSite).protocol + path;
+			}
+			const base = bases.find(base => base && path.startsWith(base + '/'));
+			if (!base) return null;
+			path = path.slice(base.length);
 		}
-		const marker = 'attachments/';
-		const value = String(src);
-		const idx = value.indexOf(marker);
-		if (idx === -1) {
-			return null;
-		}
-		// 去掉签名参数（?exp=&sig=）和锚点，只保留存储 key
-		let key = value.slice(idx).split(/[?#]/)[0];
+		const match = /^(?:\/|(?:\.\.?\/)*)(attachments\/[^?#]+)(?:[?#].*)?$/.exec(path);
+		if (!match) return null;
+		let key = match[1];
 		try {
 			key = decodeURIComponent(key);
 		} catch {

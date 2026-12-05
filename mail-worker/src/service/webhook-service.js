@@ -1,5 +1,5 @@
 import domainUtils from '../utils/domain-utils';
-import { signAttContent } from '../utils/att-sign';
+import attService from './att-service';
 
 const webhookService = {
 
@@ -25,6 +25,8 @@ const webhookService = {
 			headers['Authorization'] = webhookSecret;
 		}
 
+		const message = { ...emailRow };
+		await attService.signMessageContents(c, [message], { keepPlaceholder: true });
 		const body = JSON.stringify({
 			emailId: emailRow.emailId,
 			sendEmail: emailRow.sendEmail,
@@ -34,7 +36,7 @@ const webhookService = {
 			subject: emailRow.subject,
 			text: emailRow.text,
 			// 保留 {{domain}} 占位符，附件地址追加 24 小时有效的签名
-			content: await signAttContent(c.env, emailRow.content, { keepPlaceholder: true }),
+			content: message.content,
 			code: emailRow.code,
 			createTime: emailRow.createTime
 		});

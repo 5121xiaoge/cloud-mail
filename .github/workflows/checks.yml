@@ -1,0 +1,44 @@
+name: Tests and builds
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - run: npm install --global --ignore-scripts pnpm@11.25.0
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+        working-directory: mail-vue
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+        working-directory: mail-worker
+      - run: pnpm test:unit
+        working-directory: mail-vue
+      - run: pnpm exec vite build --mode local-check
+        working-directory: mail-vue
+      - name: Bundle Worker without deployment
+        working-directory: mail-vue
+        run: |
+          node --input-type=commonjs <<'NODE'
+          const { createRequire } = require('node:module')
+          const { resolve } = require('node:path')
+          const { buildSync } = createRequire(require.resolve('vite/package.json'))('esbuild')
+          buildSync({
+            absWorkingDir: resolve('../mail-worker'),
+            entryPoints: ['src/index.js'],
+            bundle: true,
+            format: 'esm',
+            platform: 'browser',
+            external: ['cloudflare:*', 'node:*'],
+            write: false,
+          })
+          NODE

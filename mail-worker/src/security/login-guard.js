@@ -46,6 +46,10 @@ const loginGuard = {
 		if (now - record.last > this.policy.windowSeconds) {
 			record.count = 0;
 		}
+		if (record.lockUntil > 0 && now >= record.lockUntil + this.policy.levelMemorySeconds) {
+			record.level = 0;
+			record.lockUntil = 0;
+		}
 		return record;
 	},
 

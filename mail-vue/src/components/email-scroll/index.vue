@@ -109,7 +109,9 @@
                   <div class="email-text">
                     <span class="email-subject" :style="(item.unread === EmailUnreadEnum.UNREAD && showUnread)  ? 'font-weight: bold' : ''">
                       <div class="unread" v-if="!isMobile && (item.unread === EmailUnreadEnum.UNREAD && showUnread) "/>
-                      <span v-if="item.code" class="code-tag" @click.stop="copyText(item.code)">[{{ t('codeLabel') }}{{ item.code }}]</span>
+                      <button v-if="item.code" type="button" class="code-tag"
+                              :aria-label="`${t('copyCode')}: ${item.code}`"
+                              @click.stop="copyText(item.code)">[{{ t('codeLabel') }}{{ item.code }}]</button>
                       <span class="subject-text">
                         <slot name="subject" :email="item" >
                           {{ item.subject || '\u200B' }}
@@ -272,6 +274,7 @@ import {useEmailStore} from "@/store/email.js";
 import {useAccountStore} from "@/store/account.js";
 import {useUiStore} from "@/store/ui.js";
 import {useSettingStore} from "@/store/setting.js";
+import {emailDetail} from "@/request/email.js";
 import {hasPerm} from "@/perm/perm.js";
 import {fromNow} from "@/utils/day.js";
 import {useI18n} from "vue-i18n";
@@ -330,7 +333,7 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['jump', 'refresh-before', 'delete-draft', 'right-search'])
+const emit = defineEmits(['jump', 'refresh-before', 'delete-draft', 'right-search', 'list-ready'])
 const {t} = useI18n()
 const settingStore = useSettingStore()
 const accountStore = useAccountStore()
@@ -522,11 +525,20 @@ useEventListener(window, 'wheel', () => {
 })
 
 function openReply(email) {
-  uiStore.writerRef.openReply(email)
+  return openForWriting(email.emailId, 'openReply')
 }
 
 function openForward(email) {
-  uiStore.writerRef.openForward(email)
+  return openForWriting(email.emailId, 'openForward')
+}
+
+async function openForWriting(emailId, action) {
+  try {
+    const email = await emailDetail(emailId)
+    if (!disposed) uiStore.writerRef?.[action](email)
+  } catch {
+    // 请求失败由通用请求处理器提示。
+  }
 }
 
 function visibleChange(e) {
@@ -885,7 +897,10 @@ async function getEmailList(refresh = false, preserveItems = false) {
     if (initializeCursor) latestEmail.value = data.latestEmail
     emailList.push(...list);
     noLoading.value = props.type === 'draft' || data.list.length < queryParam.size;
-    if (initializeCursor) total.value = data.total ?? emailList.length;
+    if (initializeCursor) {
+      total.value = data.total ?? emailList.length;
+      emit('list-ready')
+    }
   } catch {
     if (!isCurrentRequest()) return
     loadError.value = true
@@ -1290,6 +1305,10 @@ function loadData() {
       }
 
       .code-tag {
+        border: 0;
+        background: none;
+        padding: 0;
+        font-family: inherit;
         flex: 0 0 auto;
         max-width: 170px;
         height: 20px;

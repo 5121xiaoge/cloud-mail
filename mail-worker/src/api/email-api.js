@@ -14,6 +14,10 @@ app.get('/email/latest', async (c) => {
 	return c.json(result.ok(list));
 });
 
+app.get('/email/detail', async (c) => {
+	return c.json(result.ok(await emailService.detail(c, c.req.query(), userContext.getUserId(c))));
+});
+
 app.delete('/email/delete', async (c) => {
 	await emailService.delete(c, c.req.query(), userContext.getUserId(c));
 	return c.json(result.ok());

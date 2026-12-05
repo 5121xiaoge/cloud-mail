@@ -25,21 +25,25 @@ async function startPage(selectedAccount, manyEmail = 0, savedId = 2) {
     const userStore = {};
     const user = { userId: 10, account: primary, currentAccount: selectedAccount, permKeys: ['*'] };
     const requestedIds = [];
+    const removedKeys = [];
     const init = createInit(() => userStore, () => settings, () => account, async id => {
         requestedIds.push(id);
         return user;
     }, () => [], { addRoute() {} }, async () => ({ manyEmail, title: 'Cloud Mail', domainList: ['example.test'] }),
-    { global: { locale: { value: 'en' } } }, {}, { getItem: () => 'synthetic-test-session' }, { language: 'en-US' });
+    { global: { locale: { value: 'en' } } }, {}, {
+        getItem: () => 'synthetic-test-session', removeItem: key => removedKeys.push(key),
+    }, { language: 'en-US' });
     await init();
-    return { account, userStore, requestedIds };
+    return { account, userStore, requestedIds, removedKeys };
 }
 
 test('a full page reload restores the validated mailbox before the inbox mounts', async () => {
-    const { account, userStore, requestedIds } = await startPage(secondary);
+    const { account, userStore, requestedIds, removedKeys } = await startPage(secondary);
     assert.deepEqual(requestedIds, [2]);
     assert.equal(account.currentAccountId, 2);
     assert.equal(account.currentAccount, secondary);
     assert.equal(userStore.user.account, primary);
+    assert.ok(removedKeys.includes('email'));
 });
 
 test('deleted mailboxes and old servers fall back to the primary mailbox', async () => {
@@ -266,7 +270,7 @@ test('the inbox queries the displayed mailbox and tags its polling cursor with t
     );
     const signal = new AbortController().signal;
     const result = await getList(0, 50, signal);
-    assert.deepEqual(calls[0], [2, 0, 0, 0, 50, 0, signal, 1, searchParams]);
+    assert.deepEqual(calls[0], [2, 0, 0, 0, 50, 0, signal, 0, searchParams]);
     assert.equal(result.latestEmail.reqAccountId, 2);
     assert.equal(result.latestEmail.allReceive, 0);
     accountStore.currentAccountId = 1;

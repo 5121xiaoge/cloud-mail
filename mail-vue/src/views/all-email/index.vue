@@ -15,6 +15,7 @@
                  @jump="jumpContent"
                  @refresh-before="refreshBefore"
                  @right-search="rightSearch"
+                 @list-ready="onListReady"
                  :type="'all-email'"
 
     >
@@ -94,7 +95,6 @@
 import {starAdd, starCancel} from "@/request/star.js";
 import emailScroll from "@/components/email-scroll/index.vue"
 import {computed, defineOptions, reactive, ref, watch, onMounted, onUnmounted} from "vue";
-import {useEmailStore} from "@/store/email.js";
 import {
   allEmailList,
   allEmailDelete,
@@ -115,7 +115,6 @@ defineOptions({
 
 const route = useRoute()
 const {t} = useI18n();
-const emailStore = useEmailStore();
 const settingStore = useSettingStore();
 const clearTime = ref('')
 const sysEmailScroll = ref({})
@@ -151,9 +150,7 @@ const clearParams = reactive({
   subject: '',
   sendEmail: '',
   sendName: '',
-  startTime: '',
   toEmail: '',
-  endTime: '',
   type: 'eq',
 })
 
@@ -161,15 +158,12 @@ function resetClearParams() {
   clearParams.subject = ''
   clearParams.sendEmail = ''
   clearParams.sendName = ''
-  clearParams.startTime = ''
   clearParams.toEmail = ''
-  clearParams.endTime = ''
 }
 
 function closedClear() {
   resetClearParams()
   clearParams.type = 'eq'
-  clearParams.endTime = ''
   clearTime.value = null
 }
 
@@ -200,40 +194,49 @@ function openBathDelete() {
   showBathDelete.value = true
 }
 
-function batchDelete() {
-
-  if (clearTime.value) {
-    clearParams.startTime = toUtc(clearTime.value[0]).format("YYYY-MM-DD HH:mm:ss")
-    clearParams.endTime = toUtc(clearTime.value[1]).add(1, 'day').format("YYYY-MM-DD HH:mm:ss")
+async function batchDelete() {
+  const request = {...clearParams}
+  const range = clearTime.value
+  if (range?.length === 2) {
+    const end = new Date(range[1])
+    end.setDate(end.getDate() + 1)
+    request.startTime = toUtc(range[0]).format("YYYY-MM-DD HH:mm:ss")
+    request.endTime = toUtc(end).format("YYYY-MM-DD HH:mm:ss")
   }
 
-  if (!clearParams.sendEmail && !clearParams.sendName && !clearParams.subject && !clearParams.toEmail && !clearTime.value) {
+  if (!request.sendEmail && !request.sendName && !request.subject && !request.toEmail && !request.startTime) {
     showBathDelete.value = false
     return
   }
 
-  ElMessageBox.confirm(
+  try {
+    await ElMessageBox.confirm(
       t('delAllConfirm'),
       {
         confirmButtonText: t('confirm'),
         cancelButtonText: t('cancel'),
         type: 'warning',
       }
-  ).then(() => {
-    clearLoading.value = true
-
-    allEmailBatchDelete(clearParams).then(() => {
-      ElMessage({
-        message: t('clearSuccess'),
-        type: "success",
-        plain: true
-      })
-      resetClearParams()
-      sysEmailScroll.value.refreshList();
-    }).finally(() => {
-      clearLoading.value = false
+    )
+  } catch {
+    return
+  }
+  clearLoading.value = true
+  try {
+    await allEmailBatchDelete(request)
+    ElMessage({
+      message: t('clearSuccess'),
+      type: "success",
+      plain: true
     })
-  })
+    resetClearParams()
+    clearTime.value = null
+    sysEmailScroll.value.refreshList()
+  } catch {
+    // 请求失败由通用请求处理器提示，保留筛选条件以便重试。
+  } finally {
+    clearLoading.value = false
+  }
 }
 
 function rightSearch(type, value) {
@@ -289,22 +292,19 @@ function typeSelectChange() {
 }
 
 function jumpContent(email) {
-  emailStore.contentData.email = email
-  emailStore.contentData.delType = 'physics'
-  emailStore.contentData.showStar = false
-  emailStore.contentData.showReply = false
-  router.push({name: 'content', params: {mailbox: 'all-mail'}})
+  router.push({name: 'content', params: {mailbox: 'all-mail', emailId: email.emailId}})
 }
 
 
 function getEmailList(emailId, size, signal) {
-  return allEmailList({emailId, size, ...params}, signal)
+  return allEmailList({emailId, size, ...params, full: 0, deliveryCursor: 1}, signal)
 }
 
 let disposed = false
 let pullTimer
 let pulling = false
 let pullAgain = false
+let waitingForList = false
 onUnmounted(() => { disposed = true; window.clearTimeout(pullTimer); allEmailWs.stop() })
 
 function scheduleLatest() {
@@ -312,9 +312,20 @@ function scheduleLatest() {
   pullTimer = window.setTimeout(pullLatest, 150)
 }
 
+function onListReady() {
+  if (waitingForList) {
+    waitingForList = false
+    scheduleLatest()
+  }
+}
+
 async function pullLatest() {
   if (pulling) { pullAgain = true; return }
-  if (disposed || route.name !== 'all-email' || sysEmailScroll.value.firstLoad) return
+  if (disposed || route.name !== 'all-email' || !isAutoRefreshEnabled(settingStore.settings.autoRefresh)) return
+  if (!sysEmailScroll.value?.latestEmail) {
+    waitingForList = true
+    return
+  }
   if (params.type !== 'receive' || params.userEmail || params.accountEmail || params.name || params.subject) {
     sysEmailScroll.value.refreshList()
     return
@@ -324,9 +335,17 @@ async function pullLatest() {
   try {
     let list
     do {
-      list = await allEmailLatest(sysEmailScroll.value.latestEmail?.emailId || 0)
+      const cursor = sysEmailScroll.value.latestEmail
+      list = await allEmailLatest(cursor)
       if (disposed || route.name !== 'all-email' || signature !== JSON.stringify(params)) return
+      if (sysEmailScroll.value.latestEmail !== cursor) {
+        pullAgain = true
+        return
+      }
       for (const email of list) sysEmailScroll.value.addItem(email)
+      const next = sysEmailScroll.value.latestEmail
+      const cursorKey = cursor.deliveryId == null ? 'emailId' : 'deliveryId'
+      if (!(next?.[cursorKey] > cursor[cursorKey])) break
     } while (list.length >= 50)
   } catch (error) {
     if (error.code === 401 || error.code === 403) {
